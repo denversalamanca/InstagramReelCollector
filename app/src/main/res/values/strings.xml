@@ -1,1 +1,4 @@
-<resources><string name="app_name">Reel Link Collector</string></resources>
+<resources>
+    <string name="app_name">Reel Collector</string>
+    <string name="service_desc">Instagram पर लोगो दबाने से रील का लिंक सेव करता है। कोई ऑटो-स्क्रॉल नहीं।</string>
+</resources>
