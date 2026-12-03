@@ -1,6 +1,8 @@
 package com.reelcollector;
 
 import android.accessibilityservice.AccessibilityService;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.graphics.PixelFormat;
 import android.os.Handler;
@@ -25,16 +27,33 @@ public class ReelAccessibilityService extends AccessibilityService {
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private WindowManager wm;
+    private ClipboardManager cm;
     private ImageView button;
     private WindowManager.LayoutParams lp;
-    private boolean shown = false, busy = false;
+    private boolean shown = false, busy = false, awaiting = false;
+    private long sentinelTime = 0;
+
+    private final Runnable fallback = () -> {
+        if (awaiting) { awaiting = false; readNow(); }
+    };
+
+    private final ClipboardManager.OnPrimaryClipChangedListener clipListener = () -> {
+        // real copy happened (ignore the change caused by our own sentinel)
+        if (awaiting && System.currentTimeMillis() - sentinelTime > 100) {
+            awaiting = false;
+            h.removeCallbacks(fallback);
+            h.post(this::readNow);
+        }
+    };
 
     @Override
     protected void onServiceConnected() {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        cm.addPrimaryClipChangedListener(clipListener);
         buildButton();
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root != null && IG.contentEquals(String.valueOf(root.getPackageName()))) showButton();
+        if (root != null && IG.equals(String.valueOf(root.getPackageName()))) showButton();
     }
 
     @Override
@@ -43,8 +62,13 @@ public class ReelAccessibilityService extends AccessibilityService {
         if (p == null) return;
         String pkg = p.toString();
         if (IG.equals(pkg)) { showButton(); return; }
-        if (pkg.equals(getPackageName()) || pkg.equals("com.android.systemui")
-                || pkg.contains("inputmethod") || pkg.contains("keyboard")) return;
+        if (pkg.equals(getPackageName())) {
+            CharSequence cn = e.getClassName();
+            if (cn != null && cn.toString().contains("ClipReaderActivity")) return;
+            hideButton();
+            return;
+        }
+        if (pkg.equals("com.android.systemui") || pkg.contains("inputmethod") || pkg.contains("keyboard")) return;
         hideButton();
     }
 
@@ -52,6 +76,7 @@ public class ReelAccessibilityService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        if (cm != null) cm.removePrimaryClipChangedListener(clipListener);
         hideButton();
         super.onDestroy();
     }
@@ -111,11 +136,11 @@ public class ReelAccessibilityService extends AccessibilityService {
 
     private void toast(String s) { Toast.makeText(getApplicationContext(), s, Toast.LENGTH_SHORT).show(); }
 
-    // ---- main action: tap on logo ----
+    // ---- tap on logo ----
     private void onLogoTap() {
         if (busy) return;
         busy = true;
-        button.animate().alpha(0.4f).setDuration(120).withEndAction(() -> button.animate().alpha(1f).setDuration(200)).start();
+        button.animate().alpha(0.4f).setDuration(80).withEndAction(() -> button.animate().alpha(1f).setDuration(150)).start();
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null || !IG.equals(String.valueOf(root.getPackageName()))) {
@@ -123,9 +148,17 @@ public class ReelAccessibilityService extends AccessibilityService {
             busy = false;
             return;
         }
-        AccessibilityNodeInfo copy = find(root, this::isCopyLink, 0);
-        if (copy != null) { click(copy); finishCopy(); return; }
+        // put a unique marker in the clipboard so an old link can never be mistaken for a new one
+        sentinelTime = System.currentTimeMillis();
+        try { cm.setPrimaryClip(ClipData.newPlainText("rc", ClipUtil.SENTINEL + System.nanoTime())); } catch (Exception ignored) {}
+        h.postDelayed(this::startFlow, 130);
+    }
 
+    private void startFlow() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) { toast("Instagram नहीं मिला"); busy = false; return; }
+        AccessibilityNodeInfo copy = find(root, this::isCopyLink, 0);
+        if (copy != null) { clickCopy(copy); return; }
         AccessibilityNodeInfo share = find(root, this::isShare, 0);
         if (share == null) {
             toast("Share बटन नहीं मिला — रील स्क्रीन पर खोलकर दबाएँ");
@@ -140,20 +173,53 @@ public class ReelAccessibilityService extends AccessibilityService {
         h.postDelayed(() -> {
             AccessibilityNodeInfo root = getRootInActiveWindow();
             AccessibilityNodeInfo copy = root == null ? null : find(root, this::isCopyLink, 0);
-            if (copy != null) { click(copy); finishCopy(); }
-            else if (n < 8) poll(n + 1);
+            if (copy != null) clickCopy(copy);
+            else if (n < 20) poll(n + 1);
             else { toast("Copy link बटन नहीं मिला"); busy = false; }
+        }, 100);
+    }
+
+    private void clickCopy(AccessibilityNodeInfo copy) {
+        awaiting = true;
+        click(copy);
+        h.postDelayed(fallback, 900); // safety net if the clipboard-changed callback never comes
+    }
+
+    // ---- read clipboard right after the copy ----
+    /** Fast path: a tiny focusable overlay gets input focus, so the clipboard becomes readable
+     *  without leaving Instagram. If that fails, fall back to the invisible activity. */
+    private void readNow() {
+        final View probe = new View(this);
+        final boolean[] done = {false};
+        WindowManager.LayoutParams p = new WindowManager.LayoutParams(1, 1,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT);
+        p.gravity = Gravity.TOP | Gravity.START;
+
+        Runnable finish = () -> {
+            try { wm.removeView(probe); } catch (Exception ignored) {}
+        };
+        probe.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
+            if (!hasFocus || done[0]) return;
+            done[0] = true;
+            String t = ClipUtil.read(this);
+            finish.run();
+            if (t == null) launchFallback();
+            else { toast(ClipUtil.handle(this, t)); busy = false; }
+        });
+        try { wm.addView(probe, p); } catch (Exception e) { launchFallback(); return; }
+        h.postDelayed(() -> {
+            if (!done[0]) { done[0] = true; finish.run(); launchFallback(); }
         }, 300);
     }
 
-    private void finishCopy() {
-        h.postDelayed(() -> {
-            Intent i = new Intent(this, ClipReaderActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION
-                    | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
-            try { startActivity(i); } catch (Exception e) { toast("लिंक पढ़ नहीं पाया"); }
-            busy = false;
-        }, 450);
+    private void launchFallback() {
+        Intent i = new Intent(this, ClipReaderActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION
+                | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+        try { startActivity(i); } catch (Exception e) { toast("लिंक पढ़ नहीं पाया"); }
+        busy = false;
     }
 
     // ---- node helpers ----
