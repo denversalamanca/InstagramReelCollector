@@ -19,8 +19,8 @@ public class ClipReaderActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus || done) return;
         done = true;
-        String t = ClipUtil.read(this);
-        String msg = t == null ? "क्लिपबोर्ड नहीं पढ़ पाया" : ClipUtil.handle(this, t);
+        ClipUtil.Clip t = ClipUtil.read(this);
+        String msg = t == null ? "क्लिपबोर्ड नहीं पढ़ पाया" : ClipUtil.handle(this, t).msg;
         Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_SHORT).show();
         finish();
         overridePendingTransition(0, 0);

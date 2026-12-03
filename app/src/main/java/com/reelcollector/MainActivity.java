@@ -23,6 +23,9 @@ import java.util.Locale;
 
 public class MainActivity extends Activity {
     private TextView status, count, list;
+    private Button startBtn;
+    private Switch autoSw;
+    private boolean updating = false;
 
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
 
@@ -49,6 +52,17 @@ public class MainActivity extends Activity {
         status = new TextView(this);
         status.setPadding(0, dp(8), 0, dp(8));
         root.addView(status);
+
+        startBtn = btn("", v -> toggleStart());
+        root.addView(startBtn);
+
+        autoSw = new Switch(this);
+        autoSw.setText("ऑटो सेव — रील स्क्रॉल करते ही लिंक अपने आप सेव");
+        autoSw.setPadding(0, dp(8), 0, dp(8));
+        autoSw.setOnCheckedChangeListener((b, on) -> {
+            if (!updating) Prefs.set(this, Prefs.AUTO, on);
+        });
+        root.addView(autoSw);
 
         root.addView(btn("1. Accessibility चालू करें", v ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))));
@@ -83,6 +97,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Prefs.set(this, Prefs.UI_OPEN, true);   // app खुला है -> लोगो छिपा रहेगा
+        refresh();
+    }
+
+    @Override
+    protected void onPause() {
+        Prefs.set(this, Prefs.UI_OPEN, false);  // बाहर निकले -> लोगो वापस
+        super.onPause();
+    }
+
+    private void toggleStart() {
+        if (!serviceOn()) {
+            Toast.makeText(this, "पहले Accessibility में Reel Collector चालू करो", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            return;
+        }
+        Prefs.set(this, Prefs.STARTED, !Prefs.get(this, Prefs.STARTED));
         refresh();
     }
 
@@ -92,9 +123,16 @@ public class MainActivity extends Activity {
     }
 
     private void refresh() {
-        status.setText(serviceOn()
-                ? "✓ चालू है — Instagram खोलो, रील पर गुलाबी लोगो दबाओ।"
-                : "✗ बंद है — नीचे बटन से Accessibility में Reel Collector चालू करो।");
+        boolean started = Prefs.get(this, Prefs.STARTED);
+        status.setText(!serviceOn()
+                ? "✗ Accessibility बंद है — नीचे बटन से Reel Collector चालू करो।"
+                : started
+                ? "✓ चालू है — Instagram खोलो। लोगो ऊपर दिखेगा; दबाओ तो लिंक सेव।"
+                : "Accessibility चालू है। लोगो दिखाने के लिए Start दबाओ।");
+        startBtn.setText(started ? "■ Stop — लोगो बंद करें" : "▶ Start — लोगो चालू करें");
+        updating = true;
+        autoSw.setChecked(Prefs.get(this, Prefs.AUTO));
+        updating = false;
         int n = LinkStore.all(this).size();
         count.setText("सेव किए लिंक: " + n);
         list.setText(LinkStore.joined(this));

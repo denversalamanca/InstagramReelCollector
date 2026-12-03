@@ -1,9 +1,8 @@
 package com.reelcollector;
 
 import android.accessibilityservice.AccessibilityService;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.PixelFormat;
 import android.os.Handler;
 import android.os.Looper;
@@ -15,8 +14,10 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.ImageView;
 import android.widget.Toast;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -27,49 +28,54 @@ public class ReelAccessibilityService extends AccessibilityService {
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private WindowManager wm;
-    private ClipboardManager cm;
+    private android.content.ClipboardManager cm;
     private ImageView button;
     private WindowManager.LayoutParams lp;
-    private boolean shown = false, busy = false, awaiting = false;
-    private long sentinelTime = 0;
+    private boolean shown = false, busy = false, awaiting = false, autoRun = false;
+    private long ignoreUntil = 0;
 
     private final Runnable fallback = () -> {
         if (awaiting) { awaiting = false; readNow(); }
     };
+    private final Runnable autoTick = this::autoTick;
 
-    private final ClipboardManager.OnPrimaryClipChangedListener clipListener = () -> {
-        // real copy happened (ignore the change caused by our own sentinel)
-        if (awaiting && System.currentTimeMillis() - sentinelTime > 100) {
+    // Instagram's "Copy link" fired -> read right away
+    private final android.content.ClipboardManager.OnPrimaryClipChangedListener clipListener = () -> {
+        if (awaiting) {
             awaiting = false;
             h.removeCallbacks(fallback);
             h.post(this::readNow);
         }
     };
 
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefListener =
+            (sp, key) -> h.post(this::syncButton);
+
     @Override
     protected void onServiceConnected() {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         cm.addPrimaryClipChangedListener(clipListener);
+        Prefs.sp(this).registerOnSharedPreferenceChangeListener(prefListener);
         buildButton();
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root != null && IG.equals(String.valueOf(root.getPackageName()))) showButton();
+        syncButton();
+    }
+
+    /** Logo is shown whenever Start is ON (and our own app isn't in front) — independent of window events, so no flicker. */
+    private void syncButton() {
+        boolean want = Prefs.get(this, Prefs.STARTED) && !Prefs.get(this, Prefs.UI_OPEN);
+        if (want) showButton(); else hideButton();
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
-        CharSequence p = e.getPackageName();
-        if (p == null) return;
-        String pkg = p.toString();
-        if (IG.equals(pkg)) { showButton(); return; }
-        if (pkg.equals(getPackageName())) {
-            CharSequence cn = e.getClassName();
-            if (cn != null && cn.toString().contains("ClipReaderActivity")) return;
-            hideButton();
-            return;
-        }
-        if (pkg.equals("com.android.systemui") || pkg.contains("inputmethod") || pkg.contains("keyboard")) return;
-        hideButton();
+        // only Instagram scroll events reach here (see accessibility_config.xml)
+        if (e.getEventType() != AccessibilityEvent.TYPE_VIEW_SCROLLED) return;
+        if (!Prefs.get(this, Prefs.AUTO) || !Prefs.get(this, Prefs.STARTED)) return;
+        if (busy || System.currentTimeMillis() < ignoreUntil) return;
+        // wait until the scrolling has settled on a reel, then capture it once
+        h.removeCallbacks(autoTick);
+        h.postDelayed(autoTick, 1200);
     }
 
     @Override public void onInterrupt() {}
@@ -77,6 +83,7 @@ public class ReelAccessibilityService extends AccessibilityService {
     @Override
     public void onDestroy() {
         if (cm != null) cm.removePrimaryClipChangedListener(clipListener);
+        Prefs.sp(this).unregisterOnSharedPreferenceChangeListener(prefListener);
         hideButton();
         super.onDestroy();
     }
@@ -136,33 +143,42 @@ public class ReelAccessibilityService extends AccessibilityService {
 
     private void toast(String s) { Toast.makeText(getApplicationContext(), s, Toast.LENGTH_SHORT).show(); }
 
-    // ---- tap on logo ----
+    // ---- manual: tap on logo ----
     private void onLogoTap() {
         if (busy) return;
-        busy = true;
         button.animate().alpha(0.4f).setDuration(80).withEndAction(() -> button.animate().alpha(1f).setDuration(150)).start();
-
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null || !IG.equals(String.valueOf(root.getPackageName()))) {
-            toast("Instagram खुला नहीं है");
-            busy = false;
-            return;
-        }
-        // put a unique marker in the clipboard so an old link can never be mistaken for a new one
-        sentinelTime = System.currentTimeMillis();
-        try { cm.setPrimaryClip(ClipData.newPlainText("rc", ClipUtil.SENTINEL + System.nanoTime())); } catch (Exception ignored) {}
-        h.postDelayed(this::startFlow, 130);
+        startFlow(false);
     }
 
-    private void startFlow() {
+    // ---- auto: a reel was scrolled and settled ----
+    private void autoTick() {
+        if (busy || !Prefs.get(this, Prefs.AUTO) || !Prefs.get(this, Prefs.STARTED)) return;
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) { toast("Instagram नहीं मिला"); busy = false; return; }
+        if (root == null || !IG.equals(String.valueOf(root.getPackageName()))) return;
+        if (find(root, this::isCopyLink, 0) != null) return;      // share sheet already open
+        List<AccessibilityNodeInfo> shares = new ArrayList<>();
+        collect(root, this::isShare, shares, 0);
+        if (shares.size() != 1) return;                            // reel screen has exactly one share button; feed has many
+        startFlow(true);
+    }
+
+    // ---- common flow: Share -> Copy link -> read clipboard ----
+    private void startFlow(boolean auto) {
+        if (busy) return;
+        busy = true;
+        autoRun = auto;
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null || !IG.equals(String.valueOf(root.getPackageName()))) {
+            if (!auto) toast("Instagram खुला नहीं है");
+            end();
+            return;
+        }
         AccessibilityNodeInfo copy = find(root, this::isCopyLink, 0);
         if (copy != null) { clickCopy(copy); return; }
         AccessibilityNodeInfo share = find(root, this::isShare, 0);
         if (share == null) {
-            toast("Share बटन नहीं मिला — रील स्क्रीन पर खोलकर दबाएँ");
-            busy = false;
+            if (!auto) toast("Share बटन नहीं मिला — रील स्क्रीन पर खोलकर दबाएँ");
+            end();
             return;
         }
         click(share);
@@ -174,21 +190,30 @@ public class ReelAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo root = getRootInActiveWindow();
             AccessibilityNodeInfo copy = root == null ? null : find(root, this::isCopyLink, 0);
             if (copy != null) clickCopy(copy);
-            else if (n < 20) poll(n + 1);
-            else { toast("Copy link बटन नहीं मिला"); busy = false; }
+            else if (n < 25) poll(n + 1);
+            else { toast("Copy link बटन नहीं मिला"); end(); }
         }, 100);
     }
 
     private void clickCopy(AccessibilityNodeInfo copy) {
+        ClipUtil.since = System.currentTimeMillis() - 200;   // anything older than this is an old link
         awaiting = true;
         click(copy);
-        h.postDelayed(fallback, 900); // safety net if the clipboard-changed callback never comes
+        h.postDelayed(fallback, 1500); // safety net if the clipboard-changed callback never comes
+    }
+
+    private void end() {
+        busy = false;
+        autoRun = false;
+        ignoreUntil = System.currentTimeMillis() + 1500;     // our own sheet animation must not trigger auto again
     }
 
     // ---- read clipboard right after the copy ----
-    /** Fast path: a tiny focusable overlay gets input focus, so the clipboard becomes readable
-     *  without leaving Instagram. If that fails, fall back to the invisible activity. */
     private void readNow() {
+        ClipUtil.Clip direct = ClipUtil.read(this);
+        if (direct != null) { finishRead(direct); return; }
+
+        // clipboard needs focus: a tiny focusable overlay gets it without leaving Instagram
         final View probe = new View(this);
         final boolean[] done = {false};
         WindowManager.LayoutParams p = new WindowManager.LayoutParams(1, 1,
@@ -197,21 +222,33 @@ public class ReelAccessibilityService extends AccessibilityService {
                 PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.TOP | Gravity.START;
 
-        Runnable finish = () -> {
-            try { wm.removeView(probe); } catch (Exception ignored) {}
-        };
+        Runnable remove = () -> { try { wm.removeView(probe); } catch (Exception ignored) {} };
         probe.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
             if (!hasFocus || done[0]) return;
             done[0] = true;
-            String t = ClipUtil.read(this);
-            finish.run();
-            if (t == null) launchFallback();
-            else { toast(ClipUtil.handle(this, t)); busy = false; }
+            ClipUtil.Clip t = ClipUtil.read(this);
+            remove.run();
+            if (t == null) launchFallback(); else finishRead(t);
         });
         try { wm.addView(probe, p); } catch (Exception e) { launchFallback(); return; }
         h.postDelayed(() -> {
-            if (!done[0]) { done[0] = true; finish.run(); launchFallback(); }
-        }, 300);
+            if (!done[0]) { done[0] = true; remove.run(); launchFallback(); }
+        }, 400);
+    }
+
+    private void finishRead(ClipUtil.Clip clip) {
+        ClipUtil.R r = ClipUtil.handle(this, clip);
+        boolean quiet = autoRun && r.code == ClipUtil.DUP;
+        if (!quiet) toast(r.msg);
+        end();
+        // if Instagram left the share sheet open after copying, close it
+        h.postDelayed(() -> {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null && IG.equals(String.valueOf(root.getPackageName()))
+                    && find(root, this::isCopyLink, 0) != null) {
+                performGlobalAction(GLOBAL_ACTION_BACK);
+            }
+        }, 700);
     }
 
     private void launchFallback() {
@@ -219,7 +256,7 @@ public class ReelAccessibilityService extends AccessibilityService {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION
                 | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
         try { startActivity(i); } catch (Exception e) { toast("लिंक पढ़ नहीं पाया"); }
-        busy = false;
+        end();
     }
 
     // ---- node helpers ----
@@ -246,6 +283,13 @@ public class ReelAccessibilityService extends AccessibilityService {
             if (r != null) return r;
         }
         return null;
+    }
+
+    private void collect(AccessibilityNodeInfo n, Predicate<AccessibilityNodeInfo> p,
+                         List<AccessibilityNodeInfo> out, int depth) {
+        if (n == null || depth > 40) return;
+        if (p.test(n)) out.add(n);
+        for (int i = 0; i < n.getChildCount(); i++) collect(n.getChild(i), p, out, depth + 1);
     }
 
     private void click(AccessibilityNodeInfo n) {
